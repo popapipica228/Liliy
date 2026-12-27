@@ -1,0 +1,707 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>для тебя:</title>
+  <!-- Optional Telegram Web App SDK (gracefully ignored in regular browsers) -->
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@200;300;400&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100dvh;
+      overflow: hidden;
+      /* Deep obsidian/espresso-navy outer edge fading to warm charcoal-bronze behind the lily */
+      background: radial-gradient(circle at 50% 48%, #1b1712 0%, #121010 46%, #0a090c 100%);
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      color: #f8f4ec;
+      user-select: none;
+      touch-action: none;
+    }
+
+    .scene {
+      position: relative;
+      width: 100%;
+      height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+
+    /* Minimalist top text with delicate spacing and soft fade-in */
+    .header-title {
+      position: absolute;
+      top: max(env(safe-area-inset-top, 20px), 26px);
+      left: 0;
+      right: 0;
+      text-align: center;
+      font-size: clamp(18px, 4.6vw, 24px);
+      font-weight: 200;
+      letter-spacing: 0.22em;
+      color: rgba(252, 248, 238, 0.9);
+      text-shadow:
+        0 0 24px rgba(242, 202, 114, 0.32),
+        0 0 8px rgba(255, 250, 240, 0.22);
+      pointer-events: none;
+      z-index: 10;
+      opacity: 0;
+      transform: translateY(-6px);
+      animation: fadeInTitle 1.8s ease-out 0.25s forwards;
+    }
+
+    @keyframes fadeInTitle {
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: grab;
+    }
+
+    canvas:active {
+      cursor: grabbing;
+    }
+
+    /* Subtle bottom hint that fades away after interaction */
+    .hint {
+      position: absolute;
+      bottom: max(env(safe-area-inset-bottom, 18px), 22px);
+      left: 0;
+      right: 0;
+      text-align: center;
+      font-size: 11px;
+      font-weight: 300;
+      letter-spacing: 0.14em;
+      color: rgba(235, 224, 198, 0.32);
+      pointer-events: none;
+      z-index: 10;
+      transition: opacity 0.8s ease;
+    }
+  </style>
+</head>
+<body>
+  <div class="scene">
+    <div class="header-title">для тебя:</div>
+    <canvas id="lilyCanvas"></canvas>
+    <div class="hint" id="hint">потяни, чтобы повернуть • нажми для перезапуска</div>
+  </div>
+
+  <script>
+    // ---------------------------------------------------------
+    // 0. TELEGRAM MINI APP SAFE INITIALIZATION
+    // ---------------------------------------------------------
+    try {
+      const tg = window.Telegram && window.Telegram.WebApp;
+      if (tg) {
+        tg.ready();
+        tg.expand();
+        if (typeof tg.setHeaderColor === 'function') tg.setHeaderColor('#0a090c');
+        if (typeof tg.setBackgroundColor === 'function') tg.setBackgroundColor('#0a090c');
+      }
+    } catch (e) {
+      // Running outside Telegram — safe to ignore
+    }
+
+    // ---------------------------------------------------------
+    // 1. CANVAS & HIGH-DPI SETUP
+    // ---------------------------------------------------------
+    const canvas = document.getElementById('lilyCanvas');
+    const ctx = canvas.getContext('2d');
+    const hintEl = document.getElementById('hint');
+
+    let width = 0;
+    let height = 0;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+
+    function resize() {
+      width = window.innerWidth;
+      height = window.innerHeight;
+      canvas.width = Math.floor(width * dpr);
+      canvas.height = Math.floor(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    window.addEventListener('resize', resize);
+    resize();
+
+    // ---------------------------------------------------------
+    // 2. 3D MATH UTILITIES
+    // ---------------------------------------------------------
+    function normalize(x, y, z) {
+      const len = Math.hypot(x, y, z) || 1;
+      return [x / len, y / len, z / len];
+    }
+
+    function cross(ax, ay, az, bx, by, bz) {
+      return [
+        ay * bz - az * by,
+        az * bx - ax * bz,
+        ax * by - ay * bx
+      ];
+    }
+
+    const LIGHT_KEY = normalize(-0.42, -0.78, 0.46);
+    const LIGHT_FILL = normalize(0.65, 0.25, -0.35);
+
+    // ASCII glyph ramp ordered from delicate dots to dense glowing characters
+    const RAMP = '.,:;+*#@%';
+
+    // ---------------------------------------------------------
+    // 3. PARAMETRIC 3D WHITE & GOLD LILY GEOMETRY
+    // ---------------------------------------------------------
+    const particles = [];
+    const pollenDust = [];
+
+    /**
+     * Evaluates a point on one arching, recurved lily petal.
+     * u in [0..1] along length from throat to tip
+     * v in [-1..1] across width from left edge to right edge
+     */
+    function sampleLilyPetal(u, v, phi, isInner) {
+      const length = isInner ? 1.48 : 1.62;
+      const maxWidth = isInner ? 0.50 : 0.40;
+
+      // Graceful tapered silhouette: narrow throat, full belly, pointed tip
+      const widthEnvelope = Math.sin(Math.pow(u, 0.72) * Math.PI) * (1 - 0.14 * Math.pow(u, 2.2));
+      const localWidth = v * maxWidth * widthEnvelope;
+
+      // Trumpet curve flaring outward then gracefully recurving backward at the tip
+      const radialOut = 0.05 + length * (0.28 * u + 0.62 * Math.pow(u, 1.55) + 0.26 * Math.pow(Math.max(0, u - 0.62) / 0.38, 2.1));
+      const heightArch = -0.58 + length * (0.95 * u - 0.62 * Math.pow(u, 2.15) - 0.34 * Math.pow(Math.max(0, u - 0.58) / 0.42, 2.25));
+
+      // Subtle cup curvature + crisp longitudinal central rib/vein
+      const cup = (v * v) * 0.13 * Math.sin(u * Math.PI * 0.9);
+      const centralRib = -Math.exp(-Math.pow(v / 0.11, 2)) * 0.042 * (1 - 0.3 * u);
+      const edgeRipple = Math.sin(u * Math.PI * 3.0) * 0.022 * Math.pow(Math.abs(v), 1.8) * Math.sin(u * Math.PI);
+
+      // Slight vertical offset between inner and outer whorl
+      const yOffset = isInner ? 0.04 : -0.02;
+
+      const r = radialOut - cup * 0.42 + centralRib;
+      const y = heightArch + yOffset + cup * 0.55 + edgeRipple;
+      const xLocal = r;
+      const zLocal = localWidth;
+
+      const cosP = Math.cos(phi);
+      const sinP = Math.sin(phi);
+
+      return {
+        x: xLocal * cosP - zLocal * sinP,
+        y: y,
+        z: xLocal * sinP + zLocal * cosP
+      };
+    }
+
+    function createScatterPosition(baseRadius = 2.5) {
+      const a = Math.random() * Math.PI * 2;
+      const e = (Math.random() - 0.5) * Math.PI;
+      const d = baseRadius + Math.random() * 2.2;
+      return {
+        sx: Math.cos(a) * Math.cos(e) * d,
+        sy: Math.sin(e) * d - 0.45,
+        sz: Math.sin(a) * Math.cos(e) * d
+      };
+    }
+
+    function buildLily() {
+      particles.length = 0;
+      const eps = 0.02;
+
+      // 6 petals: 3 inner + 3 outer offset by 60 degrees
+      const whorls = [
+        { isInner: false, count: 3, offset: Math.PI / 3 },
+        { isInner: true, count: 3, offset: 0 }
+      ];
+
+      for (const whorl of whorls) {
+        const uSteps = whorl.isInner ? 24 : 26;
+        const vSteps = whorl.isInner ? 16 : 14;
+
+        for (let k = 0; k < whorl.count; k++) {
+          const phi = whorl.offset + (k * Math.PI * 2) / whorl.count;
+
+          for (let iu = 0; iu <= uSteps; iu++) {
+            const u = iu / uSteps;
+            for (let iv = 0; iv <= vSteps; iv++) {
+              const v = (iv / vSteps) * 2 - 1;
+
+              // Skip overly cramped points at the very base and tip
+              if ((u < 0.04 || u > 0.98) && Math.abs(v) > 0.45) continue;
+
+              const p = sampleLilyPetal(u, v, phi, whorl.isInner);
+              const pu = sampleLilyPetal(Math.min(1, u + eps), v, phi, whorl.isInner);
+              const pv = sampleLilyPetal(u, Math.min(1, v + eps), phi, whorl.isInner);
+
+              const nRaw = cross(
+                pu.x - p.x, pu.y - p.y, pu.z - p.z,
+                pv.x - p.x, pv.y - p.y, pv.z - p.z
+              );
+              const dotUp = nRaw[1] * -1; // Prefer upward-facing lit surface
+              const sign = dotUp >= 0 ? 1 : -1;
+              const n = normalize(nRaw[0] * sign, nRaw[1] * sign, nRaw[2] * sign);
+
+              const scat = createScatterPosition(2.1);
+              const isRib = Math.abs(v) < 0.11;
+              const isEdge = Math.abs(v) > 0.82 || u > 0.9;
+              const isSpeckle = u > 0.12 && u < 0.52 && Math.abs(v) < 0.62 && Math.random() < 0.055;
+
+              particles.push({
+                tx: p.x,
+                ty: p.y,
+                tz: p.z,
+                nx: n[0],
+                ny: n[1],
+                nz: n[2],
+                ...scat,
+                u,
+                v: Math.abs(v),
+                kind: isSpeckle ? 'speckle' : 'petal',
+                isRib,
+                isEdge,
+                isInner: whorl.isInner,
+                delay: u * 0.28 + Math.random() * 0.12,
+                phase: Math.random() * Math.PI * 2
+              });
+            }
+          }
+        }
+      }
+
+      // 6 arching golden filaments topped with elongated warm-amber anthers
+      for (let i = 0; i < 6; i++) {
+        const phi = (i * Math.PI * 2) / 6 + 0.52;
+        const cosP = Math.cos(phi);
+        const sinP = Math.sin(phi);
+        const segs = 22;
+
+        for (let s = 0; s <= segs; s++) {
+          const t = s / segs;
+          const r = 0.04 + Math.pow(t, 1.35) * 0.56;
+          const y = -0.52 + t * 1.18 - Math.pow(Math.max(0, t - 0.55), 2) * 0.24;
+          const scat = createScatterPosition(1.8);
+
+          particles.push({
+            tx: r * cosP,
+            ty: y,
+            tz: r * sinP,
+            nx: cosP,
+            ny: -0.4,
+            nz: sinP,
+            ...scat,
+            u: t,
+            v: 0,
+            kind: 'filament',
+            delay: 0.18 + t * 0.24 + Math.random() * 0.08,
+            phase: Math.random() * Math.PI * 2
+          });
+        }
+
+        // Elongated glowing golden anther perched at the tip of each filament
+        const tipR = 0.60;
+        const tipY = 0.61;
+        for (let a = 0; a < 28; a++) {
+          const lt = (a / 27) * 2 - 1;
+          const angle = Math.random() * Math.PI * 2;
+          const rad = 0.018 + Math.random() * 0.032 * (1 - lt * lt * 0.55);
+          const ax = tipR * cosP + (-sinP * lt * 0.115) + Math.cos(angle) * rad;
+          const ay = tipY + lt * 0.032 + Math.sin(angle) * rad * 0.7;
+          const az = tipR * sinP + (cosP * lt * 0.115) + Math.sin(angle) * rad;
+          const scat = createScatterPosition(2.0);
+
+          particles.push({
+            tx: ax,
+            ty: ay,
+            tz: az,
+            nx: cosP,
+            ny: -0.6,
+            nz: sinP,
+            ...scat,
+            u: 1,
+            v: 0,
+            kind: 'anther',
+            delay: 0.34 + Math.random() * 0.12,
+            phase: Math.random() * Math.PI * 2
+          });
+        }
+      }
+
+      // 1 central delicate pistil/stigma slightly taller than stamens
+      const pistilSegs = 26;
+      for (let s = 0; s <= pistilSegs; s++) {
+        const t = s / pistilSegs;
+        const y = -0.54 + t * 1.44;
+        const sway = Math.sin(t * Math.PI * 0.7) * 0.04;
+        const scat = createScatterPosition(1.6);
+
+        particles.push({
+          tx: sway,
+          ty: y,
+          tz: 0,
+          nx: 0,
+          ny: -1,
+          nz: 0.2,
+          ...scat,
+          u: t,
+          v: 0,
+          kind: 'pistil',
+          delay: 0.1 + t * 0.2,
+          phase: Math.random() * Math.PI * 2
+        });
+      }
+
+      // Soft cream-gold 3-lobed stigma crown
+      for (let c = 0; c < 36; c++) {
+        const ang = Math.random() * Math.PI * 2;
+        const lobe = 0.032 + Math.abs(Math.cos(ang * 1.5)) * 0.04;
+        const rad = lobe * Math.sqrt(Math.random());
+        const scat = createScatterPosition(1.9);
+
+        particles.push({
+          tx: 0.03 + Math.cos(ang) * rad,
+          ty: 0.90 + (Math.random() - 0.5) * 0.04,
+          tz: Math.sin(ang) * rad,
+          nx: 0,
+          ny: -1,
+          nz: 0,
+          ...scat,
+          u: 1,
+          v: 0,
+          kind: 'stigma',
+          delay: 0.32 + Math.random() * 0.1,
+          phase: Math.random() * Math.PI * 2
+        });
+      }
+
+      // Warm glowing golden-amber core throat
+      for (let i = 0; i < 65; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const r = Math.sqrt(Math.random()) * 0.14;
+        const y = -0.55 + Math.random() * 0.18;
+        const scat = createScatterPosition(1.5);
+
+        particles.push({
+          tx: Math.cos(a) * r,
+          ty: y,
+          tz: Math.sin(a) * r,
+          nx: 0,
+          ny: -1,
+          nz: 0,
+          ...scat,
+          u: 0,
+          v: 0,
+          kind: 'core',
+          delay: Math.random() * 0.12,
+          phase: Math.random() * Math.PI * 2
+        });
+      }
+    }
+
+    function buildPollenDust() {
+      pollenDust.length = 0;
+      for (let i = 0; i < 42; i++) {
+        pollenDust.push({
+          x: Math.random(),
+          y: Math.random(),
+          r: 0.9 + Math.random() * 2.2,
+          vx: (Math.random() - 0.5) * 0.012,
+          vy: -0.008 - Math.random() * 0.015,
+          alpha: 0.12 + Math.random() * 0.28,
+          isGold: Math.random() > 0.3,
+          twinkleOffset: Math.random() * Math.PI * 2
+        });
+      }
+    }
+
+    buildLily();
+    buildPollenDust();
+
+    // ---------------------------------------------------------
+    // 4. INTERACTIVE TOUCH / MOUSE TILT & TAP TO REPLAY
+    // ---------------------------------------------------------
+    let isDragging = false;
+    let dragStartX = 0;
+    let dragStartY = 0;
+    let userYaw = 0;
+    let userPitch = 0;
+    let targetYaw = 0;
+    let targetPitch = 0;
+    let movedDist = 0;
+
+    function onPointerDown(e) {
+      isDragging = true;
+      const pt = e.touches ? e.touches[0] : e;
+      dragStartX = pt.clientX;
+      dragStartY = pt.clientY;
+      movedDist = 0;
+    }
+
+    function onPointerMove(e) {
+      if (!isDragging) return;
+      const pt = e.touches ? e.touches[0] : e;
+      const dx = pt.clientX - dragStartX;
+      const dy = pt.clientY - dragStartY;
+      dragStartX = pt.clientX;
+      dragStartY = pt.clientY;
+      movedDist += Math.hypot(dx, dy);
+
+      targetYaw += dx * 0.0075;
+      targetPitch = Math.max(-0.55, Math.min(0.65, targetPitch + dy * 0.005));
+      hintEl.style.opacity = '0';
+    }
+
+    function onPointerUp() {
+      if (isDragging && movedDist < 6) {
+        // Gentle tap triggers dissolve or fresh bloom
+        if (elapsed < ASSEMBLE_TIME + HOLD_TIME - 0.4) {
+          elapsed = ASSEMBLE_TIME + HOLD_TIME;
+        } else {
+          elapsed = 0;
+        }
+        hintEl.style.opacity = '0';
+      }
+      isDragging = false;
+    }
+
+    canvas.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('mousemove', onPointerMove);
+    window.addEventListener('mouseup', onPointerUp);
+
+    canvas.addEventListener('touchstart', onPointerDown, { passive: true });
+    window.addEventListener('touchmove', onPointerMove, { passive: true });
+    window.addEventListener('touchend', onPointerUp);
+
+    // ---------------------------------------------------------
+    // 5. ANIMATION LOOP (ASSEMBLE -> ROTATE & BREATHE -> DISSOLVE)
+    // ---------------------------------------------------------
+    const ASSEMBLE_TIME = 3.5;
+    const HOLD_TIME = 7.0;
+    const DISPERSE_TIME = 3.5;
+    const CYCLE_TIME = ASSEMBLE_TIME + HOLD_TIME + DISPERSE_TIME;
+
+    let elapsed = 0;
+    let lastTime = performance.now();
+
+    function easeOutQuart(x) {
+      return 1 - Math.pow(1 - x, 4);
+    }
+
+    function easeInCubic(x) {
+      return x * x * x;
+    }
+
+    function render(now) {
+      const dt = Math.min((now - lastTime) / 1000, 0.05);
+      lastTime = now;
+      elapsed = (elapsed + dt) % CYCLE_TIME;
+
+      // Smoothly damp interactive drag angles
+      userYaw += (targetYaw - userYaw) * 0.1;
+      userPitch += (targetPitch - userPitch) * 0.1;
+
+      ctx.clearRect(0, 0, width, height);
+
+      const cx = width * 0.5;
+      const cy = height * 0.51;
+      const scale = Math.min(width, height) * 0.31;
+
+      // Soft warm champagne-gold aura behind the floating lily
+      const aura = ctx.createRadialGradient(cx, cy, scale * 0.04, cx, cy, scale * 1.45);
+      aura.addColorStop(0, 'rgba(244, 214, 152, 0.13)');
+      aura.addColorStop(0.45, 'rgba(218, 186, 128, 0.055)');
+      aura.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = aura;
+      ctx.fillRect(0, 0, width, height);
+
+      // Ambient drifting golden pollen dust
+      for (const d of pollenDust) {
+        d.x = (d.x + d.vx * dt + 1) % 1;
+        d.y = (d.y + d.vy * dt + 1) % 1;
+        const twinkle = 0.65 + 0.35 * Math.sin(now * 0.0018 + d.twinkleOffset);
+        ctx.beginPath();
+        ctx.arc(d.x * width, d.y * height, d.r, 0, Math.PI * 2);
+        ctx.fillStyle = d.isGold
+          ? `rgba(246, 206, 118, ${d.alpha * twinkle})`
+          : `rgba(248, 244, 236, ${d.alpha * 0.75 * twinkle})`;
+        ctx.fill();
+      }
+
+      // Determine animation phase
+      let phaseMode = 'hold';
+      let baseT = 1;
+      if (elapsed < ASSEMBLE_TIME) {
+        phaseMode = 'assemble';
+        baseT = elapsed / ASSEMBLE_TIME;
+      } else if (elapsed < ASSEMBLE_TIME + HOLD_TIME) {
+        phaseMode = 'hold';
+        baseT = 1;
+      } else {
+        phaseMode = 'disperse';
+        baseT = (elapsed - (ASSEMBLE_TIME + HOLD_TIME)) / DISPERSE_TIME;
+      }
+
+      // Continuous graceful 3D rotation + gentle breathing tilt
+      const rotY = now * 0.00038 + userYaw;
+      const rotX = 0.56 + Math.sin(now * 0.00042) * 0.09 + userPitch;
+      const breathe = 1 + Math.sin(now * 0.0018) * 0.024;
+
+      const cosY = Math.cos(rotY);
+      const sinY = Math.sin(rotY);
+      const cosX = Math.cos(rotX);
+      const sinX = Math.sin(rotX);
+
+      const projected = [];
+
+      for (let i = 0; i < particles.length; i++) {
+        const p = particles[i];
+
+        let f = 1;
+        if (phaseMode === 'assemble') {
+          const local = Math.min(1, Math.max(0, (baseT - p.delay * 0.55) / 0.72));
+          f = easeOutQuart(local);
+        } else if (phaseMode === 'disperse') {
+          const local = Math.min(1, Math.max(0, (baseT - (0.35 - p.delay) * 0.42) / 0.76));
+          f = 1 - easeInCubic(local);
+        }
+
+        // Graceful spiral swirl during assembly and upward drift on dissolve
+        const swirl = (1 - f) * 1.55;
+        const cS = Math.cos(swirl);
+        const sS = Math.sin(swirl);
+
+        const rx0 = p.sx * cS - p.sz * sS;
+        const rz0 = p.sx * sS + p.sz * cS;
+        const driftUp = phaseMode === 'disperse' ? (1 - f) * 0.85 : 0;
+
+        const px = rx0 + (p.tx * breathe - rx0) * f;
+        const py = (p.sy - driftUp) + (p.ty * breathe - (p.sy - driftUp)) * f;
+        const pz = rz0 + (p.tz * breathe - rz0) * f;
+
+        // 3D rotation
+        const x1 = px * cosY - pz * sinY;
+        const z1 = px * sinY + pz * cosY;
+        const y2 = py * cosX - z1 * sinX;
+        const z2 = py * sinX + z1 * cosX;
+
+        // Rotate normal for shading
+        const nx1 = p.nx * cosY - p.nz * sinY;
+        const nz1 = p.nx * sinY + p.nz * cosY;
+        const ny2 = p.ny * cosX - nz1 * sinX;
+        const nz2 = p.ny * sinX + nz1 * cosX;
+
+        const fov = 4.2;
+        const depth = fov / (fov + z2 + 1.5);
+
+        projected.push({
+          sx: cx + x1 * scale * depth,
+          sy: cy - y2 * scale * depth, // flip Y so lily points gracefully upward
+          z: z2,
+          depth,
+          nx: nx1,
+          ny: ny2,
+          nz: nz2,
+          p,
+          f
+        });
+      }
+
+      // Painter's algorithm (sort back-to-front)
+      projected.sort((a, b) => b.z - a.z);
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      const baseFont = Math.max(7.5, Math.min(11.8, scale * 0.056));
+
+      for (let i = 0; i < projected.length; i++) {
+        const item = projected[i];
+        const { sx, sy, depth, nx, ny, nz, p, f } = item;
+
+        const diffKey = Math.max(0, nx * LIGHT_KEY[0] + ny * LIGHT_KEY[1] + nz * LIGHT_KEY[2]);
+        const diffFill = Math.max(0, nx * LIGHT_FILL[0] + ny * LIGHT_FILL[1] + nz * LIGHT_FILL[2]) * 0.35;
+        const rim = Math.pow(1 - Math.abs(nz), 2.0) * 0.42;
+        const shimmer = 0.04 * Math.sin(now * 0.0028 + p.phase);
+        const lum = Math.min(1, Math.max(0, 0.22 + 0.68 * (diffKey + diffFill) + rim + shimmer));
+
+        const alpha = Math.min(1, (0.34 + 0.66 * lum) * (0.22 + 0.78 * f));
+        const charIdx = Math.min(RAMP.length - 1, Math.max(0, Math.floor(lum * (RAMP.length - 1))));
+
+        let ch = RAMP[charIdx];
+        let fontSize = baseFont * (0.76 + depth * 0.4);
+        let fill = '';
+
+        if (p.kind === 'anther') {
+          ch = lum > 0.55 ? '@' : '#';
+          fontSize *= 1.18;
+          const r = 248;
+          const g = Math.floor(178 + lum * 46);
+          const b = Math.floor(54 + lum * 40);
+          fill = `rgba(${r}, ${g}, ${b}, ${Math.min(1, alpha * 1.15)})`;
+        } else if (p.kind === 'core' || p.kind === 'speckle') {
+          ch = p.kind === 'core' ? '*' : '.';
+          fontSize *= p.kind === 'core' ? 1.08 : 0.92;
+          fill = `rgba(242, 192, 86, ${Math.min(1, alpha * (p.kind === 'core' ? 1.05 : 0.85))})`;
+        } else if (p.kind === 'filament') {
+          ch = ':';
+          fontSize *= 0.92;
+          fill = `rgba(232, 214, 168, ${Math.min(1, alpha * 0.9)})`;
+        } else if (p.kind === 'pistil' || p.kind === 'stigma') {
+          ch = p.kind === 'stigma' ? '*' : '+';
+          fontSize *= p.kind === 'stigma' ? 1.12 : 0.94;
+          fill = `rgba(250, 236, 192, ${Math.min(1, alpha * 1.05)})`;
+        } else {
+          // Lily petals: pale golden throat -> pearlescent ivory/white -> silver-taupe shadow
+          const throatGold = Math.pow(Math.max(0, 1 - p.u * 2.15), 2.1);
+          const edgeBoost = p.isEdge ? 0.16 : p.isRib ? 0.08 : 0;
+          const bLum = Math.min(1, lum + edgeBoost);
+
+          if (throatGold > 0.22) {
+            const r = Math.floor(228 + throatGold * 24);
+            const g = Math.floor(204 + throatGold * 12);
+            const b = Math.floor(142 + (1 - throatGold) * 86);
+            fill = `rgba(${r}, ${g}, ${b}, ${alpha})`;
+          } else if (bLum > 0.62) {
+            // Luminous pearlescent white / warm ivory
+            const r = Math.floor(236 + (bLum - 0.62) * 50);
+            const g = Math.floor(232 + (bLum - 0.62) * 52);
+            const b = Math.floor(222 + (bLum - 0.62) * 65);
+            fill = `rgba(${Math.min(255, r)}, ${Math.min(255, g)}, ${Math.min(255, b)}, ${alpha})`;
+          } else {
+            // Soft cool silver-grey / champagne-taupe shadows
+            const r = Math.floor(118 + bLum * 175);
+            const g = Math.floor(112 + bLum * 172);
+            const b = Math.floor(108 + bLum * 165);
+            fill = `rgba(${r}, ${g}, ${b}, ${alpha * 0.92})`;
+          }
+        }
+
+        ctx.font = `600 ${fontSize.toFixed(1)}px 'JetBrains Mono', monospace`;
+        ctx.fillStyle = fill;
+        ctx.fillText(ch, sx, sy);
+      }
+
+      requestAnimationFrame(render);
+    }
+
+    window.onload = () => {
+      resize();
+      requestAnimationFrame(render);
+    };
+  </script>
+</body>
+</html>
